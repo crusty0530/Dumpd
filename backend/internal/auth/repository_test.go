@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -88,5 +89,87 @@ func TestCreateUserRejectsShortUsername(t *testing.T) {
 	_, err := repository.CreateUser(context.Background(), "ab", "valid@example.com", "hash")
 	if err == nil {
 		t.Fatal("CreateUser returned no error for a username shorter than 3 characters")
+	}
+}
+
+func TestCreateUserRejectsDuplicateUsername(t *testing.T) {
+	repository := openTestRepository(t)
+	ctx := context.Background()
+
+	if _, err := repository.CreateUser(ctx, "duplicate_user", "first@example.com", "hash"); err != nil {
+		t.Fatalf("create initial user: %v", err)
+	}
+
+	_, err := repository.CreateUser(ctx, "duplicate_user", "second@example.com", "hash")
+	if !errors.Is(err, ErrUsernameTaken) {
+		t.Errorf("CreateUser error = %v, want %v", err, ErrUsernameTaken)
+	}
+}
+
+func TestCreateUserRejectsDuplicateEmail(t *testing.T) {
+	repository := openTestRepository(t)
+	ctx := context.Background()
+
+	if _, err := repository.CreateUser(ctx, "first_user", "duplicate@example.com", "hash"); err != nil {
+		t.Fatalf("create initial user: %v", err)
+	}
+
+	_, err := repository.CreateUser(ctx, "second_user", "duplicate@example.com", "hash")
+	if !errors.Is(err, ErrEmailTaken) {
+		t.Errorf("CreateUser error = %v, want %v", err, ErrEmailTaken)
+	}
+}
+
+func TestFindUserByUsername(t *testing.T) {
+	repository := openTestRepository(t)
+	ctx := context.Background()
+
+	created, err := repository.CreateUser(ctx, "lookup_user", "lookup@example.com", "hash")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	found, err := repository.FindUserByUsername(ctx, "lookup_user")
+	if err != nil {
+		t.Fatalf("FindUserByUsername returned an unexpected error: %v", err)
+	}
+	if found.ID != created.ID || found.Username != created.Username || found.Email != created.Email {
+		t.Errorf("FindUserByUsername returned %+v, want user %+v", found, created)
+	}
+}
+
+func TestFindUserByEmail(t *testing.T) {
+	repository := openTestRepository(t)
+	ctx := context.Background()
+
+	created, err := repository.CreateUser(ctx, "lookup_user", "lookup@example.com", "hash")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	found, err := repository.FindUserByEmail(ctx, "lookup@example.com")
+	if err != nil {
+		t.Fatalf("FindUserByEmail returned an unexpected error: %v", err)
+	}
+	if found.ID != created.ID || found.Username != created.Username || found.Email != created.Email {
+		t.Errorf("FindUserByEmail returned %+v, want user %+v", found, created)
+	}
+}
+
+func TestFindUserByUnknownUsername(t *testing.T) {
+	repository := openTestRepository(t)
+
+	_, err := repository.FindUserByUsername(context.Background(), "unknown_user")
+	if !errors.Is(err, ErrUserNotFound) {
+		t.Errorf("FindUserByUsername error = %v, want %v", err, ErrUserNotFound)
+	}
+}
+
+func TestFindUserByUnknownEmail(t *testing.T) {
+	repository := openTestRepository(t)
+
+	_, err := repository.FindUserByEmail(context.Background(), "unknown@example.com")
+	if !errors.Is(err, ErrUserNotFound) {
+		t.Errorf("FindUserByEmail error = %v, want %v", err, ErrUserNotFound)
 	}
 }
