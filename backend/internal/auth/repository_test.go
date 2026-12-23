@@ -173,3 +173,31 @@ func TestFindUserByUnknownEmail(t *testing.T) {
 		t.Errorf("FindUserByEmail error = %v, want %v", err, ErrUserNotFound)
 	}
 }
+
+func TestFindUserByUsernameReturnsDatabaseError(t *testing.T) {
+	repository := openTestRepository(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := repository.FindUserByUsername(ctx, "lookup_user")
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("FindUserByUsername error = %v, want an error wrapping %v", err, context.Canceled)
+	}
+	if errors.Is(err, ErrUserNotFound) {
+		t.Errorf("FindUserByUsername error = %v, want a database error rather than ErrUserNotFound", err)
+	}
+}
+
+func TestFindUserByEmailReturnsDatabaseError(t *testing.T) {
+	repository := openTestRepository(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := repository.FindUserByEmail(ctx, "lookup@example.com")
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("FindUserByEmail error = %v, want an error wrapping %v", err, context.Canceled)
+	}
+	if errors.Is(err, ErrUserNotFound) {
+		t.Errorf("FindUserByEmail error = %v, want a database error rather than ErrUserNotFound", err)
+	}
+}
