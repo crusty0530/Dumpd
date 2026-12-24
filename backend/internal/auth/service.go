@@ -63,6 +63,7 @@ var (
 	ErrPasswordTooShort       = errors.New("password must be at least 8 characters long")
 	ErrPasswordTooLong        = errors.New("password must be 72 or less bytes")
 	ErrInvalidCredentials     = errors.New("invalid username, email, or password")
+	ErrSessionExpired         = errors.New("session has expired")
 )
 
 // helper function to validate the username
@@ -189,4 +190,51 @@ func (s *Service) Login(ctx context.Context, identifier string, password string)
 	}
 
 	return token, nil
+}
+
+// helper function to check if the session is expired
+func (s *Service) isExpired(session Session, now time.Time) bool {
+	return s.absoluteTimeout <= now.Sub(session.CreatedAt) || s.idleTimeout <= now.Sub(session.LastUsedAt)
+}
+
+// athenticates a user by checking if a session exists and if so, that the session is still valid
+func (s *Service) Authenticate(ctx context.Context, token string) (Session, error) {
+	hashedToken := hashToken(token)
+	session, err := s.repository.FindSessionByTokenHash(ctx, hashedToken)
+
+	if errors.Is(err, ErrSessionNotFound) {
+		return Session{}, ErrSessionNotFound
+	}
+
+	if err != nil {
+		return Session{}, fmt.Errorf("authenticating session: %w", err)
+	}
+
+	now := s.now()
+	if s.isExpired(session, now) {
+		// cleanup failure doesn't change the outcome
+		_ = s.repository.DeleteSession(ctx, hashedToken)
+		return Session{}, ErrSessionExpired
+	}
+
+	err = s.repository.TouchSession(ctx, hashedToken)
+	if err != nil {
+		return Session{}, fmt.Errorf("touching session: %w", err)
+	}
+
+	session.LastUsedAt = now
+
+	return session, nil
+}
+
+// logs out the active user and deletes the session
+func (s *Service) Logout(ctx context.Context, token string) error {
+	hashedToken := hashToken(token)
+
+	err := s.repository.DeleteSession(ctx, hashedToken)
+	if err != nil {
+		return fmt.Errorf("deleting session: %w", err)
+	}
+
+	return nil
 }

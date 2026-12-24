@@ -14,18 +14,28 @@ import (
 )
 
 type fakeRepository struct {
-	createUserCalls int
-	username        string
-	email           string
-	passwordHash    string
-	createUserErr   error
-	users           map[string]User
-	usernameFindErr error
-	emailFindErr    error
+	createUserCalls     int
+	username            string
+	email               string
+	passwordHash        string
+	createUserErr       error
+	users               map[string]User
+	usernameFindErr     error
+	emailFindErr        error
 	createSessionCalled bool
 	sessionTokenHash    []byte
 	sessionUserID       pgtype.UUID
 	createSessionErr    error
+	session             Session
+	findSessionErr      error
+	findSessionCalled   bool
+	findSessionHash     []byte
+	touchSessionCalled  bool
+	touchSessionHash    []byte
+	touchSessionErr     error
+	deleteSessionCalled bool
+	deleteSessionHash   []byte
+	deleteSessionErr    error
 }
 
 func (f *fakeRepository) CreateUser(_ context.Context, username string, email string, passwordHash string) (User, error) {
@@ -82,22 +92,36 @@ func (f *fakeRepository) CreateSession(_ context.Context, tokenHash []byte, user
 	return Session{TokenHash: tokenHash, UserID: userID}, nil
 }
 
-func (*fakeRepository) FindSessionByTokenHash(context.Context, []byte) (Session, error) {
-	return Session{}, nil
+func (f *fakeRepository) FindSessionByTokenHash(_ context.Context, tokenHash []byte) (Session, error) {
+	f.findSessionCalled = true
+	f.findSessionHash = append([]byte(nil), tokenHash...)
+	if f.findSessionErr != nil {
+		return Session{}, f.findSessionErr
+	}
+	return f.session, nil
 }
 
-func (*fakeRepository) TouchSession(context.Context, []byte) error {
-	return nil
+func (f *fakeRepository) TouchSession(_ context.Context, tokenHash []byte) error {
+	f.touchSessionCalled = true
+	f.touchSessionHash = append([]byte(nil), tokenHash...)
+	return f.touchSessionErr
 }
 
-func (*fakeRepository) DeleteSession(context.Context, []byte) error {
-	return nil
+func (f *fakeRepository) DeleteSession(_ context.Context, tokenHash []byte) error {
+	f.deleteSessionCalled = true
+	f.deleteSessionHash = append([]byte(nil), tokenHash...)
+	return f.deleteSessionErr
 }
 
 func newTestService(t *testing.T, repository authRepository) *Service {
 	t.Helper()
-	fixedTime := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
-	service, err := NewService(repository, func() time.Time { return fixedTime }, time.Minute, time.Hour, bcrypt.MinCost)
+	base := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	return newTestServiceWithClock(t, repository, func() time.Time { return base })
+}
+
+func newTestServiceWithClock(t *testing.T, repository authRepository, now func() time.Time) *Service {
+	t.Helper()
+	service, err := NewService(repository, now, 2*time.Hour, 24*time.Hour, bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("NewService returned an unexpected error: %v", err)
 	}
@@ -457,4 +481,244 @@ func TestLoginCreateSessionError(t *testing.T) {
 	if !repository.createSessionCalled {
 		t.Error("Login did not call CreateSession")
 	}
+}
+
+func TestIsExpired(t *testing.T) {
+	base := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	idleTimeout := 2 * time.Hour
+	absoluteTimeout := 24 * time.Hour
+	service := &Service{idleTimeout: idleTimeout, absoluteTimeout: absoluteTimeout}
+	tests := []struct {
+		name    string
+		session Session
+		want    bool
+	}{
+		{
+			name: "idle just under limit",
+			session: Session{
+				CreatedAt:  base.Add(-time.Hour),
+				LastUsedAt: base.Add(-idleTimeout + time.Second),
+			},
+		},
+		{
+			name: "idle exactly at limit",
+			session: Session{
+				CreatedAt:  base.Add(-time.Hour),
+				LastUsedAt: base.Add(-idleTimeout),
+			},
+			want: true,
+		},
+		{
+			name: "idle over limit",
+			session: Session{
+				CreatedAt:  base.Add(-time.Hour),
+				LastUsedAt: base.Add(-idleTimeout - time.Second),
+			},
+			want: true,
+		},
+		{
+			name: "absolute just under limit with recent use",
+			session: Session{
+				CreatedAt:  base.Add(-absoluteTimeout + time.Second),
+				LastUsedAt: base.Add(-time.Minute),
+			},
+		},
+		{
+			name: "absolute exactly at limit with recent use",
+			session: Session{
+				CreatedAt:  base.Add(-absoluteTimeout),
+				LastUsedAt: base.Add(-time.Minute),
+			},
+			want: true,
+		},
+		{
+			name: "absolute over limit with recent use",
+			session: Session{
+				CreatedAt:  base.Add(-absoluteTimeout - time.Second),
+				LastUsedAt: base.Add(-time.Minute),
+			},
+			want: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := service.isExpired(test.session, base); got != test.want {
+				t.Errorf("isExpired() = %t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
+func TestAuthenticate(t *testing.T) {
+	base := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	const token = "test-session-token"
+
+	t.Run("valid fresh session touches and returns current last-used time", func(t *testing.T) {
+		now := base
+		repository := &fakeRepository{
+			session: Session{
+				TokenHash:  hashToken(token),
+				CreatedAt:  base.Add(-time.Hour),
+				LastUsedAt: base.Add(-time.Minute),
+			},
+		}
+		service := newTestServiceWithClock(t, repository, func() time.Time { return now })
+
+		session, err := service.Authenticate(context.Background(), token)
+		if err != nil {
+			t.Fatalf("Authenticate returned an unexpected error: %v", err)
+		}
+		if !repository.findSessionCalled {
+			t.Fatal("Authenticate did not look up the session")
+		}
+		if !repository.touchSessionCalled {
+			t.Fatal("Authenticate did not call TouchSession")
+		}
+		if !bytes.Equal(repository.touchSessionHash, hashToken(token)) {
+			t.Errorf("TouchSession hash = %x, want %x", repository.touchSessionHash, hashToken(token))
+		}
+		if !session.LastUsedAt.Equal(now) {
+			t.Errorf("returned LastUsedAt = %v, want %v", session.LastUsedAt, now)
+		}
+		if repository.deleteSessionCalled {
+			t.Error("Authenticate deleted a fresh session")
+		}
+	})
+
+	t.Run("unknown token", func(t *testing.T) {
+		repository := &fakeRepository{findSessionErr: ErrSessionNotFound}
+		service := newTestServiceWithClock(t, repository, func() time.Time { return base })
+
+		_, err := service.Authenticate(context.Background(), token)
+		if !errors.Is(err, ErrSessionNotFound) {
+			t.Errorf("Authenticate error = %v, want %v", err, ErrSessionNotFound)
+		}
+		if repository.touchSessionCalled || repository.deleteSessionCalled {
+			t.Error("Authenticate changed a session that was not found")
+		}
+	})
+
+	t.Run("idle-expired session is deleted without touching", func(t *testing.T) {
+		repository := &fakeRepository{
+			session: Session{
+				CreatedAt:  base.Add(-time.Hour),
+				LastUsedAt: base.Add(-2 * time.Hour),
+			},
+		}
+		service := newTestServiceWithClock(t, repository, func() time.Time { return base })
+
+		_, err := service.Authenticate(context.Background(), token)
+		if !errors.Is(err, ErrSessionExpired) {
+			t.Errorf("Authenticate error = %v, want %v", err, ErrSessionExpired)
+		}
+		if !repository.deleteSessionCalled {
+			t.Fatal("Authenticate did not delete the expired session")
+		}
+		if repository.touchSessionCalled {
+			t.Error("Authenticate touched an expired session")
+		}
+	})
+
+	t.Run("absolute-expired session is deleted", func(t *testing.T) {
+		repository := &fakeRepository{
+			session: Session{
+				CreatedAt:  base.Add(-24 * time.Hour),
+				LastUsedAt: base.Add(-time.Minute),
+			},
+		}
+		service := newTestServiceWithClock(t, repository, func() time.Time { return base })
+
+		_, err := service.Authenticate(context.Background(), token)
+		if !errors.Is(err, ErrSessionExpired) {
+			t.Errorf("Authenticate error = %v, want %v", err, ErrSessionExpired)
+		}
+		if !repository.deleteSessionCalled {
+			t.Error("Authenticate did not delete the expired session")
+		}
+	})
+
+	t.Run("delete failure does not change expiration result", func(t *testing.T) {
+		repository := &fakeRepository{
+			session: Session{
+				CreatedAt:  base.Add(-time.Hour),
+				LastUsedAt: base.Add(-2 * time.Hour),
+			},
+			deleteSessionErr: errors.New("delete failed"),
+		}
+		service := newTestServiceWithClock(t, repository, func() time.Time { return base })
+
+		_, err := service.Authenticate(context.Background(), token)
+		if !errors.Is(err, ErrSessionExpired) {
+			t.Errorf("Authenticate error = %v, want %v", err, ErrSessionExpired)
+		}
+		if !repository.deleteSessionCalled {
+			t.Error("Authenticate did not attempt to delete the expired session")
+		}
+	})
+
+	t.Run("repository lookup error", func(t *testing.T) {
+		repository := &fakeRepository{findSessionErr: errors.New("db down")}
+		service := newTestServiceWithClock(t, repository, func() time.Time { return base })
+
+		_, err := service.Authenticate(context.Background(), token)
+		if err == nil {
+			t.Fatal("Authenticate returned no error for a repository failure")
+		}
+		if errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrSessionExpired) {
+			t.Errorf("Authenticate error = %v, want a non-sentinel repository error", err)
+		}
+	})
+
+	t.Run("touch failure", func(t *testing.T) {
+		repository := &fakeRepository{
+			session: Session{
+				CreatedAt:  base.Add(-time.Hour),
+				LastUsedAt: base.Add(-time.Minute),
+			},
+			touchSessionErr: errors.New("touch failed"),
+		}
+		service := newTestServiceWithClock(t, repository, func() time.Time { return base })
+
+		_, err := service.Authenticate(context.Background(), token)
+		if err == nil {
+			t.Fatal("Authenticate returned no error when TouchSession failed")
+		}
+		if !repository.touchSessionCalled {
+			t.Error("Authenticate did not call TouchSession")
+		}
+	})
+}
+
+func TestLogout(t *testing.T) {
+	const token = "test-session-token"
+
+	t.Run("success deletes the hashed token", func(t *testing.T) {
+		repository := &fakeRepository{}
+		service := newTestService(t, repository)
+
+		if err := service.Logout(context.Background(), token); err != nil {
+			t.Fatalf("Logout returned an unexpected error: %v", err)
+		}
+		if !repository.deleteSessionCalled {
+			t.Fatal("Logout did not call DeleteSession")
+		}
+		if !bytes.Equal(repository.deleteSessionHash, hashToken(token)) {
+			t.Errorf("DeleteSession hash = %x, want %x", repository.deleteSessionHash, hashToken(token))
+		}
+	})
+
+	t.Run("delete failure is returned", func(t *testing.T) {
+		deleteErr := errors.New("delete failed")
+		repository := &fakeRepository{deleteSessionErr: deleteErr}
+		service := newTestService(t, repository)
+
+		err := service.Logout(context.Background(), token)
+		if !errors.Is(err, deleteErr) {
+			t.Errorf("Logout error = %v, want wrapped %v", err, deleteErr)
+		}
+		if !repository.deleteSessionCalled {
+			t.Error("Logout did not call DeleteSession")
+		}
+	})
 }
