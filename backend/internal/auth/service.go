@@ -2,6 +2,9 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"strings"
@@ -12,7 +15,8 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-type repositoryMethods interface {
+// repository methods
+type authRepository interface {
 	CreateUser(ctx context.Context, username string, email string, passwordHash string) (User, error)
 	FindUserByUsername(ctx context.Context, username string) (User, error)
 	FindUserByEmail(ctx context.Context, email string) (User, error)
@@ -23,34 +27,45 @@ type repositoryMethods interface {
 }
 
 type Service struct {
-	repository      repositoryMethods
+	repository      authRepository
 	now             func() time.Time
 	idleTimeout     time.Duration
 	absoluteTimeout time.Duration
 	bcryptCost      int
+	dummyHash       []byte
 }
 
-func NewService(repository repositoryMethods, now func() time.Time, idleTimeout time.Duration, absoluteTimeout time.Duration, bcryptCost int) *Service {
+// creates a new service with the fields
+func NewService(repository authRepository, now func() time.Time, idleTimeout time.Duration, absoluteTimeout time.Duration, bcryptCost int) (*Service, error) {
+	dummyHash, err := bcrypt.GenerateFromPassword([]byte("dummy-hash-dummy!"), bcryptCost)
+	if err != nil {
+		return nil, fmt.Errorf("creating dummy hash: %w", err)
+	}
+
 	return &Service{
 		repository:      repository,
 		now:             now,
 		idleTimeout:     idleTimeout,
 		absoluteTimeout: absoluteTimeout,
 		bcryptCost:      bcryptCost,
-	}
+		dummyHash:       dummyHash,
+	}, nil
 }
 
+// specific errors
 var (
-	ErrUsernameTooShort       = errors.New("username must be between 3 or more characters long")
+	ErrUsernameTooShort       = errors.New("username must be at least 3 characters long")
 	ErrUsernameTooLong        = errors.New("username must be 32 or less characters")
 	ErrUsernameContainsSpaces = errors.New("username must not contain spaces")
 	ErrUsernameContainsAt     = errors.New("username must not contain @ symbol")
 	ErrEmailEmpty             = errors.New("email must not be empty")
 	ErrEmailNotValid          = errors.New("email is not a valid address")
-	ErrPasswordTooShort       = errors.New("password must be 8 or more characters long")
+	ErrPasswordTooShort       = errors.New("password must be at least 8 characters long")
 	ErrPasswordTooLong        = errors.New("password must be 72 or less bytes")
+	ErrInvalidCredentials     = errors.New("invalid username, email, or password")
 )
 
+// helper function to validate the username
 func validateUsername(username string) error {
 	usernameLength := utf8.RuneCountInString(username)
 
@@ -69,6 +84,7 @@ func validateUsername(username string) error {
 	return nil
 }
 
+// helper function to validate the email
 func validateEmail(email string) error {
 	if email == "" {
 		return ErrEmailEmpty
@@ -79,6 +95,7 @@ func validateEmail(email string) error {
 	return nil
 }
 
+// helper function to validate teh password
 func validatePassword(password string) error {
 	if len(password) > 72 {
 		return ErrPasswordTooLong
@@ -89,6 +106,7 @@ func validatePassword(password string) error {
 	return nil
 }
 
+// registers a user with the following username, email, password
 func (s *Service) Register(ctx context.Context, username string, email string, password string) (User, error) {
 	username = strings.ToLower(strings.TrimSpace(username))
 	email = strings.ToLower(strings.TrimSpace(email))
@@ -110,4 +128,65 @@ func (s *Service) Register(ctx context.Context, username string, email string, p
 	}
 
 	return s.repository.CreateUser(ctx, username, email, string(passwordHash))
+}
+
+const tokenLength = 32
+
+// helper function to generate a opaque session token
+func generateToken() (string, error) {
+	b := make([]byte, tokenLength)
+
+	_, err := rand.Read(b)
+	if err != nil {
+		return "", fmt.Errorf("generating token: %w", err)
+	}
+
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// helper function to hash the opaque session token
+func hashToken(token string) []byte {
+	hashedToken := sha256.Sum256([]byte(token))
+	return hashedToken[:]
+}
+
+// logs in a user with the if the username or email as an identifier matches a user and the password matches as well
+func (s *Service) Login(ctx context.Context, identifier string, password string) (string, error) {
+	identifier = strings.ToLower(strings.TrimSpace(identifier))
+	var user User
+	var err error
+
+	if strings.Contains(identifier, "@") {
+		user, err = s.repository.FindUserByEmail(ctx, identifier)
+	} else {
+		user, err = s.repository.FindUserByUsername(ctx, identifier)
+	}
+
+	if errors.Is(err, ErrUserNotFound) {
+		// this line exist to keep timing equal if a user does not exist
+		_ = bcrypt.CompareHashAndPassword(s.dummyHash, []byte(password))
+		return "", ErrInvalidCredentials
+	}
+
+	if err != nil {
+		return "", fmt.Errorf("finding user: %w", err)
+	}
+
+	err = bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password))
+	if err != nil {
+		return "", ErrInvalidCredentials
+	}
+
+	token, err := generateToken()
+	if err != nil {
+		return "", err
+	}
+
+	hash := hashToken(token)
+	_, err = s.repository.CreateSession(ctx, hash, user.ID)
+	if err != nil {
+		return "", fmt.Errorf("creating session: %w", err)
+	}
+
+	return token, nil
 }
