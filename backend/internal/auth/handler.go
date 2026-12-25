@@ -1,0 +1,113 @@
+package auth
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"time"
+)
+
+// service methods
+type authService interface {
+	Register(ctx context.Context, username string, email string, password string) (User, error)
+	Login(ctx context.Context, identifier string, password string) (string, error)
+	Authenticate(ctx context.Context, token string) (Session, error)
+	Logout(ctx context.Context, token string) error
+}
+
+// defines a handler
+type Handler struct {
+	service        authService
+	secureCookies  bool
+	cookieLifetime time.Duration
+}
+
+// creates a new handler with the fields
+func NewHandler(service authService, secureCookies bool, cookieLifetime time.Duration) *Handler {
+	return &Handler{
+		service:        service,
+		secureCookies:  secureCookies,
+		cookieLifetime: cookieLifetime,
+	}
+}
+
+func (h *Handler) Routes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /auth/register", h.register)
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(value); err != nil {
+		log.Printf("writing JSON response: %v", err)
+	}
+}
+
+type errorResponse struct {
+	Error string `json:"error"`
+}
+
+func writeError(w http.ResponseWriter, status int, message string) {
+	writeJSON(w, status, errorResponse{Error: message})
+}
+
+type registerRequest struct {
+	Username string `json:"username"`
+	Email    string `json:"email"`
+	Password string `json:"password"`
+}
+
+type userResponse struct {
+	ID        string    `json:"id"`
+	Username  string    `json:"username"`
+	Email     string    `json:"email"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+func (h *Handler) register(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<12)
+
+	var req registerRequest
+	decoder := json.NewDecoder(r.Body)
+	if err := decoder.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	user, err := h.service.Register(r.Context(), req.Username, req.Email, req.Password)
+	switch {
+	case errors.Is(err, ErrUsernameTooLong),
+		errors.Is(err, ErrUsernameTooShort),
+		errors.Is(err, ErrUsernameContainsSpaces),
+		errors.Is(err, ErrUsernameContainsAt),
+		errors.Is(err, ErrEmailEmpty),
+		errors.Is(err, ErrEmailNotValid),
+		errors.Is(err, ErrPasswordTooShort),
+		errors.Is(err, ErrPasswordTooLong):
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+
+	case errors.Is(err, ErrUsernameTaken), errors.Is(err, ErrEmailTaken):
+		writeError(w, http.StatusConflict, err.Error())
+		return
+
+	case err != nil:
+		log.Printf("registering account: %v", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, userResponse{
+		ID:        user.ID.String(),
+		Username:  user.Username,
+		Email:     user.Email,
+		CreatedAt: user.CreatedAt,
+	})
+}
