@@ -18,6 +18,8 @@ type authService interface {
 	Logout(ctx context.Context, token string) error
 }
 
+const sessionCookieName = "dumpd_session"
+
 // defines a handler
 type Handler struct {
 	service        authService
@@ -36,6 +38,8 @@ func NewHandler(service authService, secureCookies bool, cookieLifetime time.Dur
 
 func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /auth/register", h.register)
+	mux.HandleFunc("POST /auth/login", h.login)
+	mux.HandleFunc("POST /auth/logout", h.logout)
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
@@ -110,4 +114,87 @@ func (h *Handler) register(w http.ResponseWriter, r *http.Request) {
 		Email:     user.Email,
 		CreatedAt: user.CreatedAt,
 	})
+}
+
+type loginRequest struct {
+	Identifier string `json:"identifier"`
+	Password   string `json:"password"`
+}
+
+func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<12)
+
+	var req loginRequest
+	decoder := json.NewDecoder(r.Body)
+	if err := decoder.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	token, err := h.service.Login(r.Context(), req.Identifier, req.Password)
+
+	switch {
+	case errors.Is(err, ErrInvalidCredentials):
+		writeError(w, http.StatusUnauthorized, err.Error())
+		return
+
+	case err != nil:
+		log.Printf("logging in account: %v", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
+	cookie := http.Cookie{
+		Name:     sessionCookieName,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   h.secureCookies,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int(h.cookieLifetime.Seconds()),
+	}
+	http.SetCookie(w, &cookie)
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// helper function to clear a cookie
+func (h *Handler) clearCookie(w http.ResponseWriter) {
+	cookie := http.Cookie{
+		Name:     sessionCookieName,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   h.secureCookies,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+	}
+	http.SetCookie(w, &cookie)
+}
+
+func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
+	cookie, err := r.Cookie(sessionCookieName)
+	if errors.Is(err, http.ErrNoCookie) {
+		h.clearCookie(w)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if err != nil {
+		log.Printf("retrieving cookie: %v", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
+	err = h.service.Logout(r.Context(), cookie.Value)
+	if err != nil {
+		log.Printf("logging out: %v", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
+		return
+	}
+
+	h.clearCookie(w)
+	w.WriteHeader(http.StatusNoContent)
 }

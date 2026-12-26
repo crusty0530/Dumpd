@@ -151,7 +151,7 @@ func hashToken(token string) []byte {
 	return hashedToken[:]
 }
 
-// logs in a user with the if the username or email as an identifier matches a user and the password matches as well
+// logs in a user with the if the username or email as an identifier matches a user and the password matches as well and returns the token
 func (s *Service) Login(ctx context.Context, identifier string, password string) (string, error) {
 	identifier = strings.ToLower(strings.TrimSpace(identifier))
 	var user User

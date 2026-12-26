@@ -3,19 +3,29 @@ package config
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
-// Constant Values
+// Default values
 const (
-	DefaultPort    = "8080"
+	DefaultPort            = "8080"
+	DefaultIdleTimeout     = 24 * time.Hour
+	DefaultAbsoluteTimeout = 7 * 24 * time.Hour
+)
+
+// Enviroment values
+const (
 	envDatabaseURL = "DATABASE_URL"
 	envPort        = "PORT"
 )
 
-// Define environment variables
+// Config holds settings the server runs with
 type Config struct {
-	Port        string
-	DatabaseURL string
+	Port            string
+	DatabaseURL     string
+	IdleTimeout     time.Duration
+	AbsoluteTimeout time.Duration
+	SecureCookies   bool
 }
 
 // InvalidConfigError lists every missing environment variable.
@@ -30,7 +40,12 @@ func (e *InvalidConfigError) Error() string {
 
 // Load reads the environment variables
 func Load(lookup func(string) string) (Config, error) {
-	config := Config{Port: lookup(envPort), DatabaseURL: lookup(envDatabaseURL)}
+	config := Config{Port: lookup(envPort),
+		DatabaseURL:     lookup(envDatabaseURL),
+		IdleTimeout:     DefaultIdleTimeout,
+		AbsoluteTimeout: DefaultAbsoluteTimeout,
+		SecureCookies:   false}
+
 	var missingKeys []string
 
 	if config.Port == "" {
