@@ -8,6 +8,8 @@ import (
 	"log"
 	"net/http"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // service methods
@@ -15,10 +17,16 @@ type authService interface {
 	Register(ctx context.Context, username string, email string, password string) (User, error)
 	Login(ctx context.Context, identifier string, password string) (string, error)
 	Authenticate(ctx context.Context, token string) (Session, error)
+	CurrentUser(ctx context.Context, userID pgtype.UUID) (User, error)
 	Logout(ctx context.Context, token string) error
 }
 
 const sessionCookieName = "dumpd_session"
+
+var (
+	ErrInvalidRequestBody  = "invalid request body"
+	ErrInternalServerError = "internal server error"
+)
 
 // defines a handler
 type Handler struct {
@@ -40,6 +48,7 @@ func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /auth/register", h.register)
 	mux.HandleFunc("POST /auth/login", h.login)
 	mux.HandleFunc("POST /auth/logout", h.logout)
+	mux.Handle("GET /auth/me", h.RequireAuth(http.HandlerFunc(h.currentUser)))
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
@@ -77,11 +86,11 @@ func (h *Handler) register(w http.ResponseWriter, r *http.Request) {
 	var req registerRequest
 	decoder := json.NewDecoder(r.Body)
 	if err := decoder.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeError(w, http.StatusBadRequest, ErrInvalidRequestBody)
 		return
 	}
 	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeError(w, http.StatusBadRequest, ErrInvalidRequestBody)
 		return
 	}
 
@@ -104,7 +113,7 @@ func (h *Handler) register(w http.ResponseWriter, r *http.Request) {
 
 	case err != nil:
 		log.Printf("registering account: %v", err)
-		writeError(w, http.StatusInternalServerError, "internal server error")
+		writeError(w, http.StatusInternalServerError, ErrInternalServerError)
 		return
 	}
 
@@ -127,11 +136,11 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	var req loginRequest
 	decoder := json.NewDecoder(r.Body)
 	if err := decoder.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeError(w, http.StatusBadRequest, ErrInvalidRequestBody)
 		return
 	}
 	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+		writeError(w, http.StatusBadRequest, ErrInvalidRequestBody)
 		return
 	}
 
@@ -144,7 +153,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 
 	case err != nil:
 		log.Printf("logging in account: %v", err)
-		writeError(w, http.StatusInternalServerError, "internal server error")
+		writeError(w, http.StatusInternalServerError, ErrInternalServerError)
 		return
 	}
 
@@ -184,17 +193,43 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		log.Printf("retrieving cookie: %v", err)
-		writeError(w, http.StatusInternalServerError, "internal server error")
+		writeError(w, http.StatusInternalServerError, ErrInternalServerError)
 		return
 	}
 
 	err = h.service.Logout(r.Context(), cookie.Value)
 	if err != nil {
 		log.Printf("logging out: %v", err)
-		writeError(w, http.StatusInternalServerError, "internal server error")
+		writeError(w, http.StatusInternalServerError, ErrInternalServerError)
 		return
 	}
 
 	h.clearCookie(w)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) currentUser(w http.ResponseWriter, r *http.Request) {
+	session, ok := SessionFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "not authenticated")
+		return
+	}
+
+	user, err := h.service.CurrentUser(r.Context(), session.UserID)
+	switch {
+	case errors.Is(err, ErrUserNotFound):
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	case err != nil:
+		log.Printf("finding current user: %v", err)
+		writeError(w, http.StatusInternalServerError, ErrInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, userResponse{
+		ID:        user.ID.String(),
+		Username:  user.Username,
+		Email:     user.Email,
+		CreatedAt: user.CreatedAt,
+	})
 }

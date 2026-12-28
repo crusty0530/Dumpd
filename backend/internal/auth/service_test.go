@@ -22,6 +22,7 @@ type fakeRepository struct {
 	users               map[string]User
 	usernameFindErr     error
 	emailFindErr        error
+	findUserByIDErr     error
 	createSessionCalled bool
 	sessionTokenHash    []byte
 	sessionUserID       pgtype.UUID
@@ -80,6 +81,18 @@ func (f *fakeRepository) FindUserByEmail(_ context.Context, email string) (User,
 		return User{}, ErrUserNotFound
 	}
 	return user, nil
+}
+
+func (f *fakeRepository) FindUserByID(_ context.Context, id pgtype.UUID) (User, error) {
+	if f.findUserByIDErr != nil {
+		return User{}, f.findUserByIDErr
+	}
+	for _, user := range f.users {
+		if user.ID == id {
+			return user, nil
+		}
+	}
+	return User{}, ErrUserNotFound
 }
 
 func (f *fakeRepository) CreateSession(_ context.Context, tokenHash []byte, userID pgtype.UUID) (Session, error) {
@@ -171,6 +184,38 @@ func TestNewService(t *testing.T) {
 			t.Fatalf("NewService returned a non-nil service on error: %#v", service)
 		}
 	})
+}
+
+func TestCurrentUser(t *testing.T) {
+	user := User{
+		ID:       pgtype.UUID{Bytes: [16]byte{1, 2, 3}, Valid: true},
+		Username: "current_user",
+		Email:    "current@example.com",
+	}
+	repository := &fakeRepository{
+		users: map[string]User{
+			user.Username: user,
+		},
+	}
+	service := newTestService(t, repository)
+
+	got, err := service.CurrentUser(context.Background(), user.ID)
+	if err != nil {
+		t.Fatalf("CurrentUser returned an unexpected error: %v", err)
+	}
+	if got.ID != user.ID || got.Username != user.Username || got.Email != user.Email {
+		t.Errorf("CurrentUser = %+v, want %+v", got, user)
+	}
+}
+
+func TestCurrentUserPassesThroughUserNotFound(t *testing.T) {
+	repository := &fakeRepository{findUserByIDErr: ErrUserNotFound}
+	service := newTestService(t, repository)
+
+	_, err := service.CurrentUser(context.Background(), pgtype.UUID{Bytes: [16]byte{1}, Valid: true})
+	if !errors.Is(err, ErrUserNotFound) {
+		t.Errorf("CurrentUser error = %v, want %v", err, ErrUserNotFound)
+	}
 }
 
 func TestGenerateToken(t *testing.T) {

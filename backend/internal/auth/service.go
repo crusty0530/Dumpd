@@ -20,6 +20,7 @@ type authRepository interface {
 	CreateUser(ctx context.Context, username string, email string, passwordHash string) (User, error)
 	FindUserByUsername(ctx context.Context, username string) (User, error)
 	FindUserByEmail(ctx context.Context, email string) (User, error)
+	FindUserByID(ctx context.Context, id pgtype.UUID) (User, error)
 	CreateSession(ctx context.Context, tokenHash []byte, userID pgtype.UUID) (Session, error)
 	FindSessionByTokenHash(ctx context.Context, tokenHash []byte) (Session, error)
 	TouchSession(ctx context.Context, tokenHash []byte) error
@@ -237,4 +238,8 @@ func (s *Service) Logout(ctx context.Context, token string) error {
 	}
 
 	return nil
+}
+
+func (s *Service) CurrentUser(ctx context.Context, userID pgtype.UUID) (User, error) {
+	return s.repository.FindUserByID(ctx, userID)
 }

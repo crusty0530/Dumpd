@@ -33,6 +33,11 @@ type fakeAuthService struct {
 	authenticateCalled bool
 	authenticateToken  string
 
+	currentUser         User
+	currentUserErr      error
+	currentUserCalled   bool
+	currentUserID       pgtype.UUID
+
 	logoutErr    error
 	logoutCalled bool
 	logoutToken  string
@@ -57,6 +62,12 @@ func (f *fakeAuthService) Authenticate(_ context.Context, token string) (Session
 	f.authenticateCalled = true
 	f.authenticateToken = token
 	return f.authenticateSession, f.authenticateErr
+}
+
+func (f *fakeAuthService) CurrentUser(_ context.Context, userID pgtype.UUID) (User, error) {
+	f.currentUserCalled = true
+	f.currentUserID = userID
+	return f.currentUser, f.currentUserErr
 }
 
 func (f *fakeAuthService) Logout(_ context.Context, token string) error {
@@ -406,6 +417,83 @@ func TestAuthRoutesRejectGET(t *testing.T) {
 				t.Errorf("status = %d, want %d", rec.Code, http.StatusMethodNotAllowed)
 			}
 		})
+	}
+}
+
+func TestCurrentUserRouteReturnsUserWithoutPasswordHash(t *testing.T) {
+	createdAt := time.Date(2026, time.December, 25, 18, 0, 0, 0, time.UTC)
+	userID := pgtype.UUID{Bytes: [16]byte{1, 2, 3}, Valid: true}
+	service := &fakeAuthService{
+		authenticateSession: Session{UserID: userID},
+		currentUser: User{
+			ID:           userID,
+			Username:     "testuser",
+			Email:        "test@example.com",
+			PasswordHash: "secret-password-hash",
+			CreatedAt:    createdAt,
+		},
+	}
+	rec := requestThroughMux(t, service, false, time.Hour,
+		http.MethodGet, "/auth/me", "", &http.Cookie{Name: sessionCookieName, Value: "session-token"})
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body = %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	if !service.authenticateCalled || service.authenticateToken != "session-token" {
+		t.Errorf("Authenticate called = %t with token %q, want true with %q",
+			service.authenticateCalled, service.authenticateToken, "session-token")
+	}
+	if !service.currentUserCalled || service.currentUserID != userID {
+		t.Errorf("CurrentUser called = %t with ID %v, want true with ID %v",
+			service.currentUserCalled, service.currentUserID, userID)
+	}
+
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decoding response: %v", err)
+	}
+	for _, key := range []string{"id", "username", "email", "created_at"} {
+		if _, ok := body[key]; !ok {
+			t.Errorf("response is missing %q key: %s", key, rec.Body.String())
+		}
+	}
+	if len(body) != 4 {
+		t.Errorf("response keys = %v, want only id, username, email, created_at", body)
+	}
+	if _, ok := body["password_hash"]; ok {
+		t.Errorf("response contains password_hash: %s", rec.Body.String())
+	}
+	if _, ok := body["PasswordHash"]; ok {
+		t.Errorf("response contains password hash field: %s", rec.Body.String())
+	}
+}
+
+func TestCurrentUserRouteWithoutCookie(t *testing.T) {
+	service := &fakeAuthService{}
+	rec := requestThroughMux(t, service, false, time.Hour,
+		http.MethodGet, "/auth/me", "", nil)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusUnauthorized)
+	}
+	if service.authenticateCalled || service.currentUserCalled {
+		t.Error("Authenticate or CurrentUser was called without a cookie")
+	}
+}
+
+func TestCurrentUserRouteWhenUserWasDeleted(t *testing.T) {
+	service := &fakeAuthService{
+		authenticateSession: Session{UserID: pgtype.UUID{Bytes: [16]byte{1}, Valid: true}},
+		currentUserErr:      ErrUserNotFound,
+	}
+	rec := requestThroughMux(t, service, false, time.Hour,
+		http.MethodGet, "/auth/me", "", &http.Cookie{Name: sessionCookieName, Value: "session-token"})
+
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusNotFound)
+	}
+	if !service.currentUserCalled {
+		t.Error("CurrentUser was not called")
 	}
 }
 

@@ -76,6 +76,8 @@ const (
 						FROM users WHERE username = $1;`
 	findUserByEmailQuery = `SELECT id, username, email, password_hash, created_at
 						FROM users WHERE email = $1;`
+	findUserByIDQuery = `SELECT id, username, email, password_hash, created_at
+						FROM users WHERE id = $1;`
 )
 
 // Returns the user with the given username, or ErrUserNotFound.
@@ -105,6 +107,21 @@ func (r *Repository) FindUserByEmail(ctx context.Context, email string) (User, e
 		}
 
 		return User{}, fmt.Errorf("finding user by email: %w", err)
+	}
+
+	return user, nil
+}
+
+func (r *Repository) FindUserByID(ctx context.Context, id pgtype.UUID) (User, error) {
+	var user User
+	err := r.pool.QueryRow(ctx, findUserByIDQuery, id).Scan(&user.ID, &user.Username, &user.Email, &user.PasswordHash, &user.CreatedAt)
+
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return User{}, ErrUserNotFound
+		}
+
+		return User{}, fmt.Errorf("finding user by id: %w", err)
 	}
 
 	return user, nil

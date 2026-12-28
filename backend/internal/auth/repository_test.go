@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/crusty0530/Dumpd/internal/platform/database"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 func openTestRepository(t *testing.T) *Repository {
@@ -153,6 +154,34 @@ func TestFindUserByEmail(t *testing.T) {
 	}
 	if found.ID != created.ID || found.Username != created.Username || found.Email != created.Email {
 		t.Errorf("FindUserByEmail returned %+v, want user %+v", found, created)
+	}
+}
+
+func TestFindUserByID(t *testing.T) {
+	repository := openTestRepository(t)
+	ctx := context.Background()
+
+	created, err := repository.CreateUser(ctx, "id_lookup_user", "id-lookup@example.com", "hash")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+
+	found, err := repository.FindUserByID(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("FindUserByID returned an unexpected error: %v", err)
+	}
+	if found.ID != created.ID || found.Username != created.Username || found.Email != created.Email {
+		t.Errorf("FindUserByID returned %+v, want user %+v", found, created)
+	}
+}
+
+func TestFindUserByUnknownID(t *testing.T) {
+	repository := openTestRepository(t)
+	unknownID := pgtype.UUID{Bytes: [16]byte{1}, Valid: true}
+
+	_, err := repository.FindUserByID(context.Background(), unknownID)
+	if !errors.Is(err, ErrUserNotFound) {
+		t.Errorf("FindUserByID error = %v, want %v", err, ErrUserNotFound)
 	}
 }
 
